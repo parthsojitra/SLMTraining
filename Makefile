@@ -18,10 +18,11 @@ OTEL_ENDPOINT    ?= http://localhost:4318
 RUN_DESC         ?=
 INIT_ADAPTER     ?=
 RESUME_CKPT      ?=
+TUNING_MODE      ?=
 SMS              ?= [VM-HDFCBK] Rs.1,450.00 debited from A/c **4821 on 23-11-26 to swiggy@axisbank (UPI Ref: 432819284129). Avl Bal: Rs.34,210.50.
 
 .PHONY: help install install-core install-cuda lock check-hw \
-	generate-data generate-data-config train-model train-qlora list-runs \
+	generate-data generate-data-config train train-model train-qlora list-runs \
 	evaluate infer export-model notebook-run \
 	serve serve-otel serve-console-otel serve-prod load-test load-test-headless \
 	test test-unit test-integration coverage lint format clean clean-outputs
@@ -58,11 +59,13 @@ generate-data: ## Generate synthetic SMS splits (override SAMPLES=5000 DATA_DIR=
 generate-data-config: ## Generate synthetic SMS splits from GEN_CONFIG YAML
 	$(PYTHON) scripts/generate_data.py --config $(GEN_CONFIG)
 
-train-model: ## Fine-tune Qwen with LoRA (optional RUN_DESC=, INIT_ADAPTER=, RESUME_CKPT=)
-	$(PYTHON) scripts/train.py --config $(TRAIN_CONFIG) --data_dir $(DATA_DIR) $(if $(RUN_DESC),--description "$(RUN_DESC)",) $(if $(INIT_ADAPTER),--init_adapter $(INIT_ADAPTER),) $(if $(RESUME_CKPT),--resume_from_checkpoint $(RESUME_CKPT),)
+train: train-model ## Alias for train-model
 
-train-qlora: ## Fine-tune Qwen with 4-bit QLoRA (NVIDIA CUDA GPU required)
-	$(PYTHON) scripts/train.py --config $(TRAIN_CONFIG) --data_dir $(DATA_DIR) --use_4bit $(if $(RUN_DESC),--description "$(RUN_DESC)",) $(if $(INIT_ADAPTER),--init_adapter $(INIT_ADAPTER),) $(if $(RESUME_CKPT),--resume_from_checkpoint $(RESUME_CKPT),)
+train-model: ## Fine-tune model (optional MODEL_ID=, TUNING_MODE=lora|qlora, RUN_DESC=, INIT_ADAPTER=, RESUME_CKPT=)
+	$(PYTHON) scripts/train.py --config $(TRAIN_CONFIG) --data_dir $(DATA_DIR) $(if $(filter-out file default,$(origin MODEL_ID)),--model_id $(MODEL_ID),) $(if $(TUNING_MODE),--tuning_mode $(TUNING_MODE),) $(if $(RUN_DESC),--description "$(RUN_DESC)",) $(if $(INIT_ADAPTER),--init_adapter $(INIT_ADAPTER),) $(if $(RESUME_CKPT),--resume_from_checkpoint $(RESUME_CKPT),)
+
+train-qlora: ## Fine-tune model with 4-bit QLoRA (optional MODEL_ID=, RUN_DESC=, INIT_ADAPTER=, RESUME_CKPT=)
+	$(PYTHON) scripts/train.py --config $(TRAIN_CONFIG) --data_dir $(DATA_DIR) $(if $(filter-out file default,$(origin MODEL_ID)),--model_id $(MODEL_ID),) --tuning_mode qlora --use_4bit $(if $(RUN_DESC),--description "$(RUN_DESC)",) $(if $(INIT_ADAPTER),--init_adapter $(INIT_ADAPTER),) $(if $(RESUME_CKPT),--resume_from_checkpoint $(RESUME_CKPT),)
 
 list-runs: ## List versioned training runs, descriptions, losses, and latest pointer
 	$(PYTHON) -m slm_sms.cli runs --output-dir $(OUTPUT_DIR)

@@ -271,10 +271,10 @@ uv run python scripts/generate_data.py --samples 2500 --output_dir ./data --seed
 
 Fine-tuning uses **PEFT LoRA** and **TRL `SFTTrainer`** (`src/slm_sms/training/trainer.py`). Precision flags (`bf16`, `fp16`, `use_cpu`) and `SFTTrainer` kwargs (`processing_class` vs `tokenizer`) are resolved dynamically based on your hardware and installed TRL version.
 
-### Hardware Support
-- **NVIDIA GPU (CUDA)**: Optional 4-bit / 8-bit QLoRA (`bitsandbytes`), `bfloat16`/`float16`.
-- **Apple Silicon (Mac MPS)**: Trains in `float16`.
-- **CPU**: Automatic fallback (`use_cpu=True`, `float32`).
+### Hardware & Adaptation Modes (LoRA vs QLoRA)
+- **Standard LoRA (`tuning_mode: "lora"`, default)**: Trains LoRA adapters over unquantized base weights (`bfloat16`/`float16` on CUDA, `float16` on Apple Silicon MPS, `float32` on CPU).
+- **Quantized LoRA (`tuning_mode: "qlora"`)**: Loads frozen base weights in **4-bit NF4/FP4** (or **8-bit**) via `bitsandbytes` on **CUDA or Apple Silicon MPS** (requires a `bitsandbytes` build supporting your device; fails fast with install guidance if missing instead of silently loading full-precision weights).
+  - Switch globally in `config/train_config.yaml` (`model.tuning_mode: "qlora"` + `qlora:` section), via `.env` (`SLM_TUNING_MODE=qlora`), via CLI (`--mode qlora` / `--4bit`), via `Makefile` (`TUNING_MODE=qlora` or `make train-qlora`), or in Section 5 of the notebook (`TUNING_MODE = "qlora"`).
 
 ### Target LoRA Modules
 ```python
@@ -283,7 +283,7 @@ Fine-tuning uses **PEFT LoRA** and **TRL `SFTTrainer`** (`src/slm_sms/training/t
 
 ### Run Training
 ```bash
-# Via CLI
+# Via CLI (standard LoRA by default)
 uv run slm-sms train \
   --model-id "Qwen/Qwen3.5-2B" \
   --data-dir ./data \
@@ -293,8 +293,13 @@ uv run slm-sms train \
   --grad-accum 4 \
   --learning-rate 2e-4
 
-# With 4-bit QLoRA on CUDA
-uv run slm-sms train --model-id "Qwen/Qwen3.5-2B" --4bit
+# Switch between LoRA and 4-bit QLoRA via --mode (or --4bit / --8bit)
+uv run slm-sms train --config config/train_config.yaml --mode qlora --description "4-bit QLoRA run"
+uv run slm-sms train --config config/train_config.yaml --mode lora
+
+# Or via Makefile
+make train-model TUNING_MODE=qlora RUN_DESC="4-bit QLoRA run"
+make train-qlora RUN_DESC="4-bit QLoRA run"
 
 # Or via standalone script (writes to output/qwen-sms-lora/runs/<timestamp>/ and updates latest symlink)
 uv run python scripts/train.py --config config/train_config.yaml --description "Added 2500 samples with lakh formatting"

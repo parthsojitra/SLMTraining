@@ -18,6 +18,13 @@ file (auto-loaded via python-dotenv when present).
     SLM_MODEL_ID            — HuggingFace model ID or local path
     SLM_MODEL_REVISION      — commit hash to pin (blank = latest, insecure)
     SLM_ADAPTER_PATH        — LoRA adapter directory (blank = base model only)
+    SLM_TUNING_MODE         — fine-tuning mode: lora | qlora (default: lora)
+    SLM_QLORA_BITS          — quantization bit width when qlora is active: 4 | 8
+    SLM_QLORA_QUANT_TYPE    — 4-bit quantization type: nf4 | fp4 (default: nf4)
+    SLM_QLORA_DOUBLE_QUANT  — enable nested double quantization (true/false)
+    SLM_QLORA_COMPUTE_DTYPE — QLoRA compute dtype: auto | bfloat16 | float16 | float32
+    SLM_USE_4BIT            — legacy alias to enable 4-bit QLoRA (true/false)
+    SLM_USE_8BIT            — legacy alias to enable 8-bit quantization (true/false)
     SLM_LAZY_LOAD           — do not load model at startup (true/false)
     SLM_CORS_ORIGINS        — comma-separated allowed CORS origins
     SLM_API_KEY             — API key (blank = no auth enforcement)
@@ -78,6 +85,81 @@ class Settings:
     @property
     def adapter_path(self) -> str | None:
         return os.getenv("SLM_ADAPTER_PATH") or None
+
+    # ------------------------------------------------------------------
+    # Training / Quantization (LoRA vs QLoRA)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _parse_bool_env(name: str) -> bool | None:
+        raw = os.getenv(name, "").strip().lower()
+        if raw in ("true", "1", "yes"):
+            return True
+        if raw in ("false", "0", "no"):
+            return False
+        return None
+
+    @property
+    def tuning_mode(self) -> str:
+        """Fine-tuning adaptation method: 'lora' (unquantized) or 'qlora' (quantized)."""
+        explicit = os.getenv("SLM_TUNING_MODE", "").strip().lower()
+        use_4 = self._parse_bool_env("SLM_USE_4BIT") is True
+        use_8 = self._parse_bool_env("SLM_USE_8BIT") is True
+        if use_4 and use_8:
+            raise ValueError("Cannot set both SLM_USE_4BIT=true and SLM_USE_8BIT=true.")
+        if explicit:
+            if explicit not in ("lora", "qlora"):
+                raise ValueError(
+                    f"Invalid SLM_TUNING_MODE={explicit!r}; expected 'lora' or 'qlora'."
+                )
+            if explicit == "lora" and (use_4 or use_8):
+                raise ValueError(
+                    "Conflicting settings: SLM_TUNING_MODE='lora' cannot be combined with SLM_USE_4BIT=true or SLM_USE_8BIT=true."
+                )
+            return explicit
+        if use_4 or use_8:
+            return "qlora"
+        return "lora"
+
+    @property
+    def qlora_bits(self) -> int:
+        raw = os.getenv("SLM_QLORA_BITS", "").strip()
+        if raw:
+            bits = int(raw)
+            if bits not in (4, 8):
+                raise ValueError(f"Invalid SLM_QLORA_BITS={bits!r}; expected 4 or 8.")
+            return bits
+        if self._parse_bool_env("SLM_USE_8BIT") is True:
+            return 8
+        return 4
+
+    @property
+    def use_4bit(self) -> bool:
+        return self.tuning_mode == "qlora" and self.qlora_bits == 4
+
+    @property
+    def use_8bit(self) -> bool:
+        return self.tuning_mode == "qlora" and self.qlora_bits == 8
+
+    @property
+    def qlora_quant_type(self) -> str:
+        qtype = os.getenv("SLM_QLORA_QUANT_TYPE", "nf4").strip().lower()
+        if qtype not in ("nf4", "fp4"):
+            raise ValueError(f"Invalid SLM_QLORA_QUANT_TYPE={qtype!r}; expected 'nf4' or 'fp4'.")
+        return qtype
+
+    @property
+    def qlora_double_quant(self) -> bool:
+        parsed = self._parse_bool_env("SLM_QLORA_DOUBLE_QUANT")
+        return True if parsed is None else parsed
+
+    @property
+    def qlora_compute_dtype(self) -> str:
+        dtype = os.getenv("SLM_QLORA_COMPUTE_DTYPE", "auto").strip().lower()
+        if dtype not in ("auto", "bfloat16", "bf16", "float16", "fp16", "float32", "fp32"):
+            raise ValueError(
+                f"Invalid SLM_QLORA_COMPUTE_DTYPE={dtype!r}; expected auto, bfloat16, float16, or float32."
+            )
+        return dtype
 
     # ------------------------------------------------------------------
     # Inference

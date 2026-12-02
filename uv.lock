@@ -2640,6 +2640,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "accelerate" },
+    { name = "bitsandbytes" },
     { name = "datasets" },
     { name = "faker" },
     { name = "fastapi" },
@@ -2696,6 +2697,7 @@ notebook = [
 [package.metadata]
 requires-dist = [
     { name = "accelerate", specifier = ">=1.0.0" },
+    { name = "bitsandbytes", specifier = ">=0.50.2" },
     { name = "bitsandbytes", marker = "extra == 'cuda'", specifier = ">=0.43.0" },
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "faker", specifier = ">=24.0.0" },

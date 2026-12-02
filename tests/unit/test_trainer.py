@@ -490,3 +490,271 @@ def test_missing_init_or_resume_checkpoint_raises(tmp_path):
     p = SMSTrainingPipeline(output_dir=tmp_path / "out2")
     with pytest.raises(FileNotFoundError, match="Checkpoint not found"):
         p._resolve_resume_checkpoint(missing)
+
+
+def test_resolve_tuning_mode_and_config_precedence():
+    """Verify CLI flags > YAML config > Settings precedence for LoRA vs QLoRA."""
+    from slm_sms.models.model_loader import (
+        resolve_quantization_settings_from_config,
+        resolve_tuning_mode,
+    )
+
+    assert resolve_tuning_mode() == ("lora", False, False)
+    assert resolve_tuning_mode("qlora") == ("qlora", True, False)
+    assert resolve_tuning_mode("qlora", qlora_bits=8) == ("qlora", False, True)
+    assert resolve_tuning_mode(use_4bit=True) == ("qlora", True, False)
+    assert resolve_tuning_mode(use_8bit=True) == ("qlora", False, True)
+    # Changing only YAML tuning_mode='qlora' while stale use_4bit=False stays in YAML works cleanly
+    assert resolve_tuning_mode("qlora", use_4bit=False, use_8bit=False) == ("qlora", True, False)
+
+    with pytest.raises(ValueError, match="Conflicting settings"):
+        resolve_tuning_mode("lora", use_4bit=True)
+    with pytest.raises(ValueError, match="Unsupported tuning_mode"):
+        resolve_tuning_mode("full_ft")
+
+    yaml_lora = {"model": {"tuning_mode": "lora", "use_4bit": False, "use_8bit": False}}
+    yaml_qlora = {
+        "model": {"tuning_mode": "qlora", "use_4bit": True, "use_8bit": False},
+        "qlora": {"bits": 4, "quant_type": "nf4", "double_quant": True, "compute_dtype": "float16"},
+    }
+
+    # CLI --4bit or --mode qlora overrides YAML tuning_mode='lora' & use_4bit=False
+    s1 = resolve_quantization_settings_from_config(yaml_lora, cli_use_4bit=True)
+    assert s1["tuning_mode"] == "qlora"
+    assert s1["use_4bit"] is True
+
+    s2 = resolve_quantization_settings_from_config(
+        yaml_lora, cli_tuning_mode="qlora", cli_quant_type="fp4", cli_double_quant=False
+    )
+    assert s2["tuning_mode"] == "qlora"
+    assert s2["use_4bit"] is True
+    assert s2["bnb_4bit_quant_type"] == "fp4"
+    assert s2["bnb_4bit_use_double_quant"] is False
+
+    # CLI --mode lora or --no-4bit overrides YAML tuning_mode='qlora' cleanly
+    s3 = resolve_quantization_settings_from_config(yaml_qlora, cli_tuning_mode="lora")
+    assert s3["tuning_mode"] == "lora"
+    assert s3["use_4bit"] is False
+    assert s3["use_8bit"] is False
+
+    s4 = resolve_quantization_settings_from_config(yaml_qlora, cli_use_4bit=False)
+    assert s4["tuning_mode"] == "lora"
+    assert s4["use_4bit"] is False
+
+
+def test_qlora_fails_fast_when_bitsandbytes_missing_or_unsupported(tmp_path, monkeypatch):
+    """Fail fast with actionable instructions before downloading weights when QLoRA cannot run."""
+    import importlib
+    import sys
+    import types
+
+    import torch
+
+    from slm_sms.models import model_loader
+
+    monkeypatch.setattr(
+        model_loader,
+        "get_device_and_dtype",
+        lambda: (torch.device("cpu"), torch.float16, "mps"),
+    )
+
+    real_import = importlib.import_module
+
+    def missing_bnb(name, *args, **kwargs):
+        if name == "bitsandbytes":
+            raise ImportError("No module named 'bitsandbytes'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", missing_bnb)
+    monkeypatch.setattr(
+        model_loader.AutoModelForCausalLM,
+        "from_pretrained",
+        lambda *a, **kw: pytest.fail("Should not attempt weight download when bnb is missing"),
+    )
+
+    with pytest.raises(ImportError, match="bitsandbytes"):
+        model_loader.load_model("Qwen/Qwen3.5-2B", use_4bit=True)
+
+    p = SMSTrainingPipeline(
+        model_id="Qwen/Qwen3.5-2B",
+        output_dir=tmp_path / "qlora_fail_fast",
+        tuning_mode="qlora",
+    )
+    with pytest.raises(ImportError, match="tuning_mode='lora'"):
+        p.initialize_model_and_tokenizer()
+
+    # Now simulate an older bitsandbytes build that supports only CUDA while device is MPS
+    monkeypatch.setattr(importlib, "import_module", real_import)
+    fake_bnb = types.SimpleNamespace(__version__="0.43.0", supported_torch_devices={"cuda"})
+    monkeypatch.setitem(sys.modules, "bitsandbytes", fake_bnb)
+
+    with pytest.raises(RuntimeError, match="only supports \\['cuda'\\]"):
+        model_loader.load_model("Qwen/Qwen3.5-2B", use_4bit=True)
+
+
+def test_qlora_loads_bitsandbytes_config_on_mps_and_cuda(monkeypatch):
+    """Verify QLoRA passes configured BitsAndBytesConfig on both MPS and CUDA when bnb supports it."""
+    import sys
+    import types
+
+    import torch
+
+    from slm_sms.models import model_loader
+
+    fake_bnb = types.SimpleNamespace(__version__="0.46.0", supported_torch_devices={"cuda", "mps"})
+    monkeypatch.setitem(sys.modules, "bitsandbytes", fake_bnb)
+
+    captured: dict = {}
+
+    def fake_from_pretrained(model_id, **kwargs):
+        captured["model_id"] = model_id
+        captured["kwargs"] = kwargs
+        return DummyModel(DummyConfig())
+
+    monkeypatch.setattr(model_loader.AutoModelForCausalLM, "from_pretrained", fake_from_pretrained)
+    monkeypatch.setattr(
+        model_loader,
+        "get_device_and_dtype",
+        lambda: (torch.device("cpu"), torch.float16, "mps"),
+    )
+
+    model_loader.load_model(
+        "Qwen/Qwen3.5-2B",
+        use_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype="auto",
+    )
+    qcfg = captured["kwargs"]["quantization_config"]
+    assert qcfg.load_in_4bit is True
+    assert qcfg.bnb_4bit_quant_type == "nf4"
+    assert qcfg.bnb_4bit_use_double_quant is True
+    assert qcfg.bnb_4bit_compute_dtype == torch.float16
+    assert captured["kwargs"]["device_map"] == "mps"
+
+
+def test_pipeline_records_qlora_metadata_and_cli_flags(tmp_path, dummy_tokenizer, monkeypatch):
+    """Verify SMSTrainingPipeline metadata & CLI train flags cleanly switch between LoRA and QLoRA."""
+    import json
+
+    from typer.testing import CliRunner
+
+    from slm_sms.cli import app
+
+    ds = DatasetDict(
+        {
+            "train": Dataset.from_list(
+                [
+                    {
+                        "messages": [
+                            {"role": "system", "content": "hi"},
+                            {"role": "user", "content": "hi user"},
+                            {"role": "assistant", "content": "hi assistant hi"},
+                        ]
+                    }
+                ]
+            )
+        }
+    )
+
+    out_root = tmp_path / "qlora_meta"
+    p = SMSTrainingPipeline(
+        model_id="Qwen/Qwen3.5-2B",
+        output_dir=out_root,
+        tuning_mode="qlora",
+        bnb_4bit_quant_type="fp4",
+        bnb_4bit_use_double_quant=False,
+        bnb_4bit_compute_dtype="float16",
+        run_name="q1",
+    )
+    p.model = DummyModel(DummyConfig())
+    p.tokenizer = dummy_tokenizer
+    metrics = p.train(
+        dataset=ds,
+        num_train_epochs=1,
+        per_device_train_batch_size=1,
+        eval_steps=None,
+        logging_steps=1,
+    )
+    assert metrics["tuning_mode"] == "qlora"
+    meta = json.loads((p.output_dir / "run_metadata.json").read_text())
+    assert meta["tuning_mode"] == "qlora"
+    assert meta["lora"]["tuning_mode"] == "qlora"
+    assert meta["lora"]["use_4bit"] is True
+    assert meta["lora"]["use_8bit"] is False
+    assert meta["lora"]["quant_type"] == "fp4"
+    assert meta["lora"]["double_quant"] is False
+    assert meta["lora"]["compute_dtype"] == "float16"
+
+    # Verify CLI `--mode qlora` overrides config/train_config.yaml `tuning_mode: "lora"`
+    seen: dict = {}
+
+    class StubPipeline:
+        def __init__(self, **kwargs):
+            seen["init"] = kwargs
+
+        def train(self, **kwargs):
+            seen["train"] = kwargs
+            return {"train_loss": 0.1, "tuning_mode": seen["init"]["tuning_mode"]}
+
+    import slm_sms.data.dataset as ds_mod
+    import slm_sms.training.trainer as trainer_mod
+
+    monkeypatch.setattr(ds_mod, "load_hf_dataset_from_dir", lambda _d: ds)
+    monkeypatch.setattr(trainer_mod, "SMSTrainingPipeline", StubPipeline)
+
+    runner = CliRunner()
+    res = runner.invoke(
+        app,
+        [
+            "train",
+            "--config",
+            "config/train_config.yaml",
+            "--model-id",
+            "Qwen/Qwen2.5-7B-Instruct",
+            "--mode",
+            "qlora",
+            "--quant-type",
+            "fp4",
+            "--no-double-quant",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert seen["init"]["model_id"] == "Qwen/Qwen2.5-7B-Instruct"
+    assert seen["init"]["tuning_mode"] == "qlora"
+    assert seen["init"]["use_4bit"] is True
+    assert seen["init"]["bnb_4bit_quant_type"] == "fp4"
+    assert seen["init"]["bnb_4bit_use_double_quant"] is False
+
+    # Verify scripts/train.py also honors --model_id over config/train_config.yaml
+    import importlib.util
+    import sys
+
+    spec = importlib.util.spec_from_file_location("train_script", "scripts/train.py")
+    assert spec and spec.loader
+    train_script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(train_script)
+    monkeypatch.setattr(train_script, "load_hf_dataset_from_dir", lambda _d: ds)
+    monkeypatch.setattr(train_script, "SMSTrainingPipeline", StubPipeline)
+    seen.clear()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "scripts/train.py",
+            "--config",
+            "config/train_config.yaml",
+            "--model_id",
+            "Qwen/Qwen2.5-7B-Instruct",
+            "--tuning_mode",
+            "qlora",
+        ],
+    )
+    train_script.main()
+    assert seen["init"]["model_id"] == "Qwen/Qwen2.5-7B-Instruct"
+    assert seen["init"]["tuning_mode"] == "qlora"
+
+    # And `slm-sms runs` renders the Mode column cleanly
+    runs_res = runner.invoke(app, ["runs", "--output-dir", str(out_root)])
+    assert runs_res.exit_code == 0
+    assert "qlora-4bit" in runs_res.output

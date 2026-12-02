@@ -6,8 +6,16 @@ model:
     - "Qwen/Qwen2.5-3B-Instruct"
     - "Qwen/Qwen2.5-0.5B-Instruct"
   trust_remote_code: true
-  use_4bit: false       # Set true for QLoRA on CUDA
-  use_8bit: false
+  # Fine-tuning method: "lora" (fp16/bf16 base) or "qlora" (4-bit/8-bit quantized base)
+  tuning_mode: "lora"
+  use_4bit: null        # Optional override (null = follow tuning_mode + qlora.bits)
+  use_8bit: null        # Optional override (set true or qlora.bits: 8 for 8-bit)
+
+qlora:
+  bits: 4               # 4 (NF4/FP4) or 8 (INT8) when tuning_mode: "qlora"
+  quant_type: "nf4"     # "nf4" (recommended for LLMs) or "fp4"
+  double_quant: true    # Nested quantization saves extra memory
+  compute_dtype: "auto" # "auto" (bfloat16 on Ampere+ CUDA, float16 on MPS) | "bfloat16" | "float16" | "float32"
 
 lora:
   r: 16

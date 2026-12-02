@@ -26,7 +26,9 @@ from slm_sms.models.model_loader import (
     load_model,
     load_tokenizer,
     resolve_adapter_path,
+    resolve_tuning_mode,
     setup_peft_model,
+    validate_quantization_support,
 )
 
 logger = get_logger(__name__)
@@ -105,8 +107,13 @@ class SMSTrainingPipeline:
         lora_r: int = 16,
         lora_alpha: int = 32,
         lora_dropout: float = 0.05,
-        use_4bit: bool = False,
-        use_8bit: bool = False,
+        tuning_mode: str | None = None,
+        use_4bit: bool | None = None,
+        use_8bit: bool | None = None,
+        qlora_bits: int | None = None,
+        bnb_4bit_quant_type: str = "nf4",
+        bnb_4bit_use_double_quant: bool = True,
+        bnb_4bit_compute_dtype: str | torch.dtype | None = "auto",
         versioned: bool = True,
         run_name: str | None = None,
         description: str | None = None,
@@ -117,6 +124,16 @@ class SMSTrainingPipeline:
         self.versioned = versioned
         self.description = description
         self.latest_path = self.base_output_dir / "latest"
+
+        self.tuning_mode, self.use_4bit, self.use_8bit = resolve_tuning_mode(
+            tuning_mode=tuning_mode,
+            use_4bit=use_4bit,
+            use_8bit=use_8bit,
+            qlora_bits=qlora_bits,
+        )
+        self.bnb_4bit_quant_type = bnb_4bit_quant_type
+        self.bnb_4bit_use_double_quant = bnb_4bit_use_double_quant
+        self.bnb_4bit_compute_dtype = bnb_4bit_compute_dtype
 
         self.init_adapter_path: str | None = resolve_adapter_path(init_adapter_path)
         if (
@@ -136,8 +153,6 @@ class SMSTrainingPipeline:
             lora_alpha=lora_alpha,
             lora_dropout=lora_dropout,
         )
-        self.use_4bit = use_4bit
-        self.use_8bit = use_8bit
 
         self.tokenizer: PreTrainedTokenizer | None = None
         self.model: PeftModel | None = None
@@ -256,6 +271,7 @@ class SMSTrainingPipeline:
             "run_id": self.run_id,
             "description": description if description is not None else self.description,
             "model_id": self.model_id,
+            "tuning_mode": self.tuning_mode,
             "created_at_utc": datetime.now(UTC).isoformat(),
             "output_dir": str(self.output_dir),
             "versioned": self.versioned,
@@ -263,12 +279,22 @@ class SMSTrainingPipeline:
             "git": _collect_git_context(),
             "dataset": dataset_info or {},
             "lora": {
+                "tuning_mode": self.tuning_mode,
                 "r": self.lora_config.r,
                 "lora_alpha": self.lora_config.lora_alpha,
                 "lora_dropout": self.lora_config.lora_dropout,
                 "target_modules": list(target_modules) if target_modules else [],
                 "use_4bit": self.use_4bit,
                 "use_8bit": self.use_8bit,
+                **(
+                    {
+                        "quant_type": self.bnb_4bit_quant_type,
+                        "double_quant": self.bnb_4bit_use_double_quant,
+                        "compute_dtype": str(self.bnb_4bit_compute_dtype),
+                    }
+                    if self.tuning_mode == "qlora"
+                    else {}
+                ),
             },
             "training_params": training_params or {},
             "metrics": metrics,
@@ -278,10 +304,12 @@ class SMSTrainingPipeline:
 
     def initialize_model_and_tokenizer(self, adapter_path: str | Path | None = None) -> None:
         """Load tokenizer, base model, and apply fresh or checkpoint LoRA weights."""
+        validate_quantization_support(use_4bit=self.use_4bit, use_8bit=self.use_8bit)
         effective_adapter = resolve_adapter_path(adapter_path) or self.init_adapter_path
         tracer = get_tracer(__name__)
         with tracer.start_as_current_span("slm.training.init_model") as span:
             span.set_attribute("slm.model.id", self.model_id)
+            span.set_attribute("slm.tuning_mode", self.tuning_mode)
             span.set_attribute("slm.quantized.4bit", self.use_4bit)
             span.set_attribute("slm.quantized.8bit", self.use_8bit)
             if effective_adapter:
@@ -289,7 +317,11 @@ class SMSTrainingPipeline:
 
             logger.info(
                 "Initializing training model",
-                extra={"model_id": self.model_id, "init_adapter": effective_adapter},
+                extra={
+                    "model_id": self.model_id,
+                    "tuning_mode": self.tuning_mode,
+                    "init_adapter": effective_adapter,
+                },
             )
             tok_source = self.model_id
             if effective_adapter and (Path(effective_adapter) / "tokenizer_config.json").exists():
@@ -299,6 +331,9 @@ class SMSTrainingPipeline:
                 model_id=self.model_id,
                 use_4bit=self.use_4bit,
                 use_8bit=self.use_8bit,
+                bnb_4bit_quant_type=self.bnb_4bit_quant_type,
+                bnb_4bit_use_double_quant=self.bnb_4bit_use_double_quant,
+                bnb_4bit_compute_dtype=self.bnb_4bit_compute_dtype,
             )
             self.model = setup_peft_model(
                 base_model,
@@ -350,6 +385,7 @@ class SMSTrainingPipeline:
         tracer = get_tracer(__name__)
         with tracer.start_as_current_span("slm.training.run") as run_span:
             run_span.set_attribute("slm.model.id", self.model_id)
+            run_span.set_attribute("slm.training.tuning_mode", self.tuning_mode)
             run_span.set_attribute("slm.training.run_id", self.run_id)
             run_span.set_attribute("slm.training.output_dir", str(self.output_dir))
             if run_description:
@@ -586,6 +622,7 @@ class SMSTrainingPipeline:
             self._update_latest_symlink()
 
             metrics["run_id"] = self.run_id
+            metrics["tuning_mode"] = self.tuning_mode
             if run_description:
                 metrics["description"] = run_description
             if self.init_adapter_path:

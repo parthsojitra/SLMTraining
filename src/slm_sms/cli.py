@@ -73,8 +73,11 @@ def train_cli(
     config: Path | None = typer.Option(
         None, "--config", "-c", help="Optional YAML config (e.g. config/train_config.yaml)"
     ),
-    model_id: str = typer.Option(
-        settings.model_id, "--model-id", "-m", help="Hugging Face Model ID"
+    model_id: str | None = typer.Option(
+        None,
+        "--model-id",
+        "-m",
+        help="Hugging Face Model ID (overrides config YAML and SLM_MODEL_ID)",
     ),
     data_dir: Path = typer.Option(
         Path("./data"), "--data-dir", "-d", help="Directory with train.jsonl & val.jsonl"
@@ -87,7 +90,34 @@ def train_cli(
     grad_accum: int = typer.Option(16, "--grad-accum", help="Gradient accumulation steps"),
     learning_rate: float = typer.Option(2e-4, "--learning-rate", "--lr", help="Learning rate"),
     lora_r: int = typer.Option(16, "--lora-r", help="LoRA rank dimension"),
-    use_4bit: bool = typer.Option(False, "--4bit", help="Enable 4-bit QLoRA (requires CUDA)"),
+    tuning_mode: str | None = typer.Option(
+        None,
+        "--tuning-mode",
+        "--mode",
+        help="Fine-tuning method: 'lora' (16-bit base) or 'qlora' (4-bit/8-bit quantized base)",
+    ),
+    use_4bit: bool | None = typer.Option(
+        None, "--4bit/--no-4bit", help="Enable or disable 4-bit QLoRA quantization"
+    ),
+    use_8bit: bool | None = typer.Option(
+        None, "--8bit/--no-8bit", help="Enable or disable 8-bit quantization"
+    ),
+    qlora_bits: int | None = typer.Option(
+        None, "--qlora-bits", help="Quantization bit width for QLoRA (4 or 8)"
+    ),
+    quant_type: str | None = typer.Option(
+        None, "--quant-type", help="4-bit QLoRA quant type: 'nf4' or 'fp4'"
+    ),
+    double_quant: bool | None = typer.Option(
+        None,
+        "--double-quant/--no-double-quant",
+        help="Enable nested double quantization in 4-bit QLoRA",
+    ),
+    compute_dtype: str | None = typer.Option(
+        None,
+        "--compute-dtype",
+        help="QLoRA compute dtype: auto | bfloat16 | float16 | float32",
+    ),
     versioned: bool = typer.Option(
         True,
         "--versioned/--no-versioned",
@@ -117,6 +147,7 @@ def train_cli(
 ):
     """Fine-tune Qwen model with PEFT LoRA on Indian SMS extraction."""
     from slm_sms.data.dataset import load_hf_dataset_from_dir
+    from slm_sms.models.model_loader import resolve_quantization_settings_from_config
     from slm_sms.training.trainer import SMSTrainingPipeline
 
     lora_alpha = 32
@@ -128,16 +159,18 @@ def train_cli(
     save_total_limit = 2
     eval_batch_size: int | None = None
     gradient_checkpointing: bool | None = None
+    resolved_model_id = model_id
     init_adapter_path: str | Path | None = init_adapter
     resume_ckpt: str | bool | None = resume_from_checkpoint
+    raw_cfg: dict | None = None
 
     if config is not None:
         raw_cfg = load_yaml_config(config)
         m_cfg = raw_cfg.get("model", {})
         l_cfg = raw_cfg.get("lora", {})
         t_cfg = raw_cfg.get("training", {})
-        model_id = str(m_cfg.get("model_id", model_id))
-        use_4bit = bool(m_cfg.get("use_4bit", use_4bit))
+        if resolved_model_id is None:
+            resolved_model_id = m_cfg.get("model_id")
         lora_r = int(l_cfg.get("r", lora_r))
         lora_alpha = int(l_cfg.get("lora_alpha", lora_alpha))
         lora_dropout = float(l_cfg.get("lora_dropout", lora_dropout))
@@ -161,16 +194,38 @@ def train_cli(
         eval_steps = t_cfg.get("eval_steps", eval_steps)
         save_total_limit = int(t_cfg.get("save_total_limit", save_total_limit))
 
-    console.print(f"[bold blue]Starting Fine-Tuning Pipeline for {model_id}[/bold blue]")
+    resolved_model_id = str(resolved_model_id or settings.model_id)
+
+    quant_settings = resolve_quantization_settings_from_config(
+        raw_cfg,
+        cli_tuning_mode=tuning_mode,
+        cli_use_4bit=use_4bit,
+        cli_use_8bit=use_8bit,
+        cli_qlora_bits=qlora_bits,
+        cli_quant_type=quant_type,
+        cli_double_quant=double_quant,
+        cli_compute_dtype=compute_dtype,
+    )
+
+    console.print(
+        f"[bold blue]Starting Fine-Tuning Pipeline for {resolved_model_id} "
+        f"(mode={quant_settings['tuning_mode']})[/bold blue]"
+    )
     dataset = load_hf_dataset_from_dir(data_dir)
 
     pipeline = SMSTrainingPipeline(
-        model_id=model_id,
+        model_id=resolved_model_id,
         output_dir=output_dir,
         lora_r=lora_r,
         lora_alpha=lora_alpha,
         lora_dropout=lora_dropout,
-        use_4bit=use_4bit,
+        tuning_mode=quant_settings["tuning_mode"],
+        use_4bit=quant_settings["use_4bit"],
+        use_8bit=quant_settings["use_8bit"],
+        qlora_bits=quant_settings["qlora_bits"],
+        bnb_4bit_quant_type=quant_settings["bnb_4bit_quant_type"],
+        bnb_4bit_use_double_quant=quant_settings["bnb_4bit_use_double_quant"],
+        bnb_4bit_compute_dtype=quant_settings["bnb_4bit_compute_dtype"],
         versioned=versioned,
         run_name=run_name,
         description=description,
@@ -297,6 +352,7 @@ def list_runs_cli(
     table = Table(title=f"Versioned Model Runs ({output_dir})")
     table.add_column("Run ID", style="cyan")
     table.add_column("Latest", style="green")
+    table.add_column("Mode", style="yellow", no_wrap=True)
     table.add_column("Created (UTC)", style="dim")
     table.add_column("Train Loss", style="magenta")
     table.add_column("Eval Loss", style="magenta")
@@ -305,6 +361,18 @@ def list_runs_cli(
 
     for r in runs:
         m = r.get("metrics", {})
+        lora_meta = r.get("lora") or {}
+        mode_val = r.get("tuning_mode") or lora_meta.get("tuning_mode")
+        if not mode_val:
+            if lora_meta.get("use_4bit"):
+                mode_val = "qlora-4bit"
+            elif lora_meta.get("use_8bit"):
+                mode_val = "qlora-8bit"
+            else:
+                mode_val = "lora"
+        elif mode_val == "qlora":
+            mode_val = "qlora-8bit" if lora_meta.get("use_8bit") else "qlora-4bit"
+
         git_info = r.get("git") or {}
         git_str = str(git_info.get("commit") or "-")
         if git_info.get("dirty"):
@@ -314,6 +382,7 @@ def list_runs_cli(
         table.add_row(
             str(r.get("run_id", "-")),
             "*" if r.get("is_latest") else "",
+            str(mode_val),
             str(r.get("created_at_utc", "-"))[:19],
             f"{train_loss:.4f}" if isinstance(train_loss, (int, float)) else "-",
             f"{eval_loss:.4f}" if isinstance(eval_loss, (int, float)) else "-",
